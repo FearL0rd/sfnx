@@ -478,12 +478,65 @@ struct Up {
         w.p = put<uint16_t>(h.data(), h.size() * 2);
         return w;
     }
-    // the hc read's matrices: Q8_0 split, or a 16-bit GGUF's as f16
+    // FNX_DENSE_Q8: a 16-bit GGUF's dense matrices rounded to Q8_0 at load, so decode reads them with the Q8 kernels
+    // (q8s_gemv, k_hc) instead of the f16 ones. Those matrices are read in full every token. On the UD-Q8_K_XL that is
+    // the gap between Q8_0's 487 / 244 / 187 tok/s and the f16 file's 356 / 167 / 138 (docs/config.md). Off: they stay f16.
+    static bool dense_q8() {
+        static const bool on = env_flag("FNX_DENSE_Q8");
+        return on;
+    }
+    // one F16 or BF16 row as f32 (BF16 widened as stored, not first rounded to F16)
+    static void row_f32_16(const Tensor& t, int r, float* o) {
+        const size_t n = (size_t) t.ne[0];
+        const uint8_t* src = row_of(t, r, n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t b;
+            std::memcpy(&b, src + 2 * i, 2);
+            if (t.type == T_F16) o[i] = f16_to_f32(b);
+            else {
+                const uint32_t u = (uint32_t) b << 16;
+                std::memcpy(&o[i], &u, 4);
+            }
+        }
+    }
+    // rows of f32, n_in a multiple of 32, as the split Q8_0 layout dense() and q8split leave
+    DW q8_of_rows(int n_in, int n_out, const float* rows) {
+        if (n_in % 32) throw std::runtime_error("fnx: Q8_0 rows need a multiple of 32 columns, not " + std::to_string(n_in));
+        DW w;
+        w.type = T_Q8_0;
+        w.n_in = n_in;
+        w.n_out = n_out;
+        w.row_bytes = (size_t) (n_in / 32) * 34;
+        std::vector<uint8_t> h((size_t) n_out * w.row_bytes);
+        quant_q8_0(rows, (int64_t) n_in * n_out, h.data());
+        w.p = put<uint8_t>(h.data(), h.size());
+        return dense(std::move(w));
+    }
+    Q8S q8_of_16(const Tensor& t) {
+        const size_t n = (size_t) t.ne[0] * (size_t) t.nrows();
+        if (t.ne[0] % 32 || n % 32) throw std::runtime_error(t.name + ": Q8_0 needs a multiple of 32 columns");
+        std::vector<float> f(n);
+        for (int r = 0; r < (int) t.nrows(); ++r) row_f32_16(t, r, &f[(size_t) r * (size_t) t.ne[0]]);
+        std::vector<uint8_t> packed(n / 32 * 34);
+        quant_q8_0(f.data(), (int64_t) n, packed.data());
+        std::vector<int8_t> q(n);
+        std::vector<uint16_t> d(n / 32);
+        for (size_t b = 0; b < n / 32; ++b) {
+            std::memcpy(&d[b], &packed[b * 34], 2);
+            std::memcpy(&q[b * 32], &packed[b * 34 + 2], 32);
+        }
+        Q8S s;
+        s.q = put<int8_t>(q.data(), q.size());
+        s.d = put<uint16_t>(d.data(), d.size() * 2);
+        return s;
+    }
+    // the hc read's matrices: Q8_0 split, or a 16-bit GGUF's as f16 (FNX_DENSE_Q8: rounded to the Q8_0 split)
     Q8S hc_mat(const Tensor& t, int64_t nrows, int64_t width) {
         if (t.ne[0] != width || t.nrows() != nrows || t.ne[1] != nrows)
             throw std::runtime_error("fnx: " + t.name + " is " + std::to_string(t.ne[0]) + " by " + std::to_string(t.nrows()) + ", not the " +
                                      std::to_string(width) + " by " + std::to_string(nrows) + " the hc read takes");
         if (!w16(t.type)) return q8split(t);
+        if (dense_q8()) return q8_of_16(t);
         Q8S s;
         s.h = f16_all(t);
         return s;
@@ -497,7 +550,11 @@ struct Up {
     }
     DW drows(const Tensor& t, int64_t width, const std::vector<int>& rs) {
         need_width(t, width);
-        return w16(t.type) ? f16_rows2(t, rs, nullptr, {}) : dense(rows(t, rs));
+        if (!w16(t.type)) return dense(rows(t, rs));
+        if (!dense_q8()) return f16_rows2(t, rs, nullptr, {});
+        std::vector<float> f(rs.size() * (size_t) t.ne[0]);
+        for (size_t i = 0; i < rs.size(); ++i) row_f32_16(t, rs[i], &f[i * (size_t) t.ne[0]]);
+        return q8_of_rows((int) t.ne[0], (int) rs.size(), f.data());
     }
     DW drows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2, int64_t width) {
         need_width(t1, width);
@@ -505,14 +562,32 @@ struct Up {
         if (w16(t1.type) != w16(t2.type))
             throw std::runtime_error(t1.name + " (" + type_name(t1.type) + ") and " + t2.name + " (" + type_name(t2.type) +
                                      ") are read as one matrix: both 16-bit or neither");
-        return w16(t1.type) ? f16_rows2(t1, r1, &t2, r2) : dense(rows2(t1, r1, t2, r2));
+        if (!w16(t1.type)) return dense(rows2(t1, r1, t2, r2));
+        if (!dense_q8()) return f16_rows2(t1, r1, &t2, r2);
+        std::vector<float> f((r1.size() + r2.size()) * (size_t) t1.ne[0]);
+        size_t i = 0;
+        for (int r : r1) row_f32_16(t1, r, &f[i++ * (size_t) t1.ne[0]]);
+        for (int r : r2) row_f32_16(t2, r, &f[i++ * (size_t) t1.ne[0]]);
+        return q8_of_rows((int) t1.ne[0], (int) (r1.size() + r2.size()), f.data());
     }
     DW dcols(const Tensor& t, int64_t width, int64_t nrows, const std::vector<int>& blocks) {
         need_width(t, width);
         if (t.ne[1] != nrows || t.nrows() != nrows)
             throw std::runtime_error("fnx: " + t.name + " has " + std::to_string(t.nrows()) + " rows, not the " + std::to_string(nrows) +
                                      " its output takes");
-        return w16(t.type) ? f16_cols(t, blocks) : dense(cols(t, blocks));
+        if (!w16(t.type)) return dense(cols(t, blocks));
+        if (!dense_q8()) return f16_cols(t, blocks);
+        for (int b : blocks)
+            if (b < 0 || (int64_t) (b + 1) * 32 > t.ne[0])
+                throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(t.ne[0] / 32));
+        const int n_in = (int) blocks.size() * 32;
+        std::vector<float> src((size_t) t.ne[0]), slice((size_t) nrows * (size_t) n_in);
+        for (int r = 0; r < (int) nrows; ++r) {
+            row_f32_16(t, r, src.data());
+            for (size_t b = 0; b < blocks.size(); ++b)
+                std::memcpy(&slice[(size_t) r * n_in + b * 32], &src[(size_t) blocks[b] * 32], 32 * sizeof(float));
+        }
+        return q8_of_rows(n_in, (int) nrows, slice.data());
     }
     // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
     DW rows(const Tensor& t, const std::vector<int>& rows) {
@@ -1638,9 +1713,14 @@ static void plan_16bit(const Gguf& g) {
             }
         }
     }
-    if (n_f16 + n_bf16)
-        std::fprintf(stderr, "fnx: dense matrices: %zu F16, %zu BF16 held as F16 (%zu values under F16's normal range rounded, by %.3g at most)\n",
-                     n_f16, n_bf16, rounded, (double) worst);
+    if (n_f16 + n_bf16) {
+        if (env_flag("FNX_DENSE_Q8"))
+            std::fprintf(stderr, "fnx: FNX_DENSE_Q8: %zu F16 and %zu BF16 dense matrices rounded to Q8_0 (%zu BF16 values were under F16's normal range, by %.3g at most)\n",
+                         n_f16, n_bf16, rounded, (double) worst);
+        else
+            std::fprintf(stderr, "fnx: dense matrices: %zu F16, %zu BF16 held as F16 (%zu values under F16's normal range rounded, by %.3g at most)\n",
+                         n_f16, n_bf16, rounded, (double) worst);
+    }
 }
 #endif
 

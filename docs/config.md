@@ -125,7 +125,8 @@ Flash-Next setting applies. What differs:
   them), read on f32 activations in decode and on f16 in prompt reading (as llama.cpp's cuBLAS path); each matrix by its
   own type, so a Q8_0 hc down beside a BF16 hc up (as in the UD-Q8_K_XL) runs too. Those matrices are read in full every
   token, so such a file decodes slower than Q8_0 (the UD-Q8_K_XL: 356 / 167 / 138 tok/s on the edit, code and prose,
-  against Q8_0's 487 / 244 / 187). Its draft layer's experts, if 16-bit, are rounded to Q8_0 (the draft only picks which
+  against Q8_0's 487 / 244 / 187). `FNX_DENSE_Q8=1` rounds those matrices to Q8_0 at load and decode uses the Q8 kernels;
+  the logits on them then match a Q8 rounding, not the f16 read. Its draft layer's experts, if 16-bit, are rounded to Q8_0 (the draft only picks which
   tokens are tried; the main layers check them). F32 dense matrices are refused. Other types are refused as they load,
   naming what they hold that the engine cannot run (`src/moe_types.hpp` lists the experts' types). The 27B runs Q8_0
   only.
@@ -171,6 +172,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_KV8=1` | K/V rows as int8 (q8_0 groups; pooled QSA keys stay f16): ~450k positions in the f16 pool's bytes |
+| `FNX_DENSE_Q8=1` | a 16-bit GGUF's dense matrices (the hc reads, the mixers' projections, the shared expert, the head) rounded to Q8_0 at load, so decode uses the Q8 kernels. Off by default: they stay f16. On the UD-Q8_K_XL the f16 read is the 356 / 167 / 138 above, against Q8_0's 487 / 244 / 187 |
 | `FNX_BATCH_DRAFTS=0\|lookup\|1` | what a batched window carries besides each lane's next token: one row a lane, lookup drafts only, or lookup plus the draft layer (default). The plan is `src/batch_plan.hpp` |
 | `FNX_MTP_EXPERTS=q2_0` | the draft layer's experts as Strata's Q2_0 build instead of the Q4_0 made from the BF16 checkpoint: 59% of new code's drafts accepted against 63% |
 
